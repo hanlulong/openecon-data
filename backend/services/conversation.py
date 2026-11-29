@@ -52,18 +52,12 @@ def _get_sync_redis():
         try:
             import redis as _redis
 
-            # Use the same URL resolution strategy as redis_cache.py
-            redis_url = "redis://localhost:6379/0"
-            try:
-                from ..config import get_settings
-                settings = get_settings()
-                redis_url = (
-                    getattr(settings, "redis_url", None)
-                    or getattr(settings, "REDIS_URL", None)
-                    or redis_url
-                )
-            except Exception:
-                pass
+            from ..config import get_settings
+
+            # Settings owns the default. An incomplete configuration uses memory.
+            redis_url = get_settings().redis_url
+            if not redis_url:
+                return None
 
             client = _redis.Redis.from_url(
                 redis_url,
@@ -77,7 +71,7 @@ def _get_sync_redis():
         except Exception as exc:
             logger.warning(
                 "ConversationManager: Redis unavailable (%s), using in-memory only",
-                exc,
+                type(exc).__name__,
             )
             _sync_redis_client = None
 

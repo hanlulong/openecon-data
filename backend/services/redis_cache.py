@@ -148,12 +148,9 @@ class RedisCacheService:
                     self.redis_client = None
 
             try:
-                # Get Redis configuration from environment
-                redis_url = (
-                    getattr(self.settings, "redis_url", None)
-                    or getattr(self.settings, "REDIS_URL", None)
-                    or 'redis://localhost:6379/0'
-                )
+                redis_url = self.settings.redis_url
+                if not redis_url:
+                    return False
 
                 # Create connection with retry logic
                 retry = Retry(ExponentialBackoff(), 3)

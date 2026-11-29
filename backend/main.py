@@ -364,7 +364,7 @@ app = FastAPI(
 # middleware fails OPEN when Redis is unreachable (a brief unthrottled window is
 # far better than a site-wide 503). Falls back to in-memory if Redis storage
 # can't be built at boot.
-_rl_redis_uri = getattr(settings, "redis_url", None) or "redis://localhost:6379/0"
+_rl_redis_uri = settings.redis_url
 try:
     limiter = Limiter(
         key_func=get_remote_address,

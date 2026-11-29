@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -76,6 +77,26 @@ def test_every_redis_consumer_resolves_settings_redis_url(monkeypatch):
     monkeypatch.setattr(conv_mod, "_sync_redis_last_attempt", 0.0)
     assert conv_mod._get_sync_redis() is None
     assert seen["conversation"] == target
+
+
+@pytest.mark.parametrize("partial_settings", [SimpleNamespace(), SimpleNamespace(redis_url="")])
+def test_optional_persistence_uses_memory_without_a_redis_destination(monkeypatch, partial_settings):
+    import redis as sync_redis
+    from backend import config
+    from backend.services import conversation, redis_cache
+
+    sync_from_url, async_from_url = Mock(), Mock()
+    monkeypatch.setattr(config, "get_settings", lambda: partial_settings)
+    monkeypatch.setattr(conversation, "_sync_redis_client", None)
+    monkeypatch.setattr(conversation, "_sync_redis_last_attempt", 0.0)
+    monkeypatch.setattr(sync_redis.Redis, "from_url", sync_from_url)
+    monkeypatch.setattr(redis_cache, "get_settings", lambda: partial_settings)
+    monkeypatch.setattr(redis_cache.redis, "from_url", async_from_url)
+
+    assert conversation._get_sync_redis() is None
+    assert asyncio.run(redis_cache.RedisCacheService().connect()) is False
+    sync_from_url.assert_not_called()
+    async_from_url.assert_not_called()
 
 
 def test_raw_connect_to_production_redis_port_is_refused(production_isolation_state):
