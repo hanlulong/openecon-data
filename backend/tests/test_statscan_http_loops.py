@@ -1,6 +1,6 @@
-"""The StatsCan curl_cffi client must work on every event loop, not just the first.
+"""The StatsCan client must work on every event loop, not just the first.
 
-A curl_cffi AsyncSession binds to the loop it first runs on. The client used to
+An async connection pool binds to the loop it first runs on. The client used to
 keep ONE process-wide session, so the second ``asyncio.run`` (scripts, per-test
 loops, helpers that run a coroutine on a worker-thread loop) failed with
 "... attached to a different loop". These tests exercise the mechanism against
@@ -94,7 +94,7 @@ def test_one_session_per_loop_and_released_at_loop_shutdown(local_url):
     # asyncio.run cancelled the owner task, which closed the session and
     # dropped the entry — nothing keeps the finished loop alive.
     assert loop not in statscan_http._loop_sessions
-    assert getattr(session, "_closed", False) is True
+    assert session.is_closed
 
 
 def test_explicit_session_is_used_verbatim():

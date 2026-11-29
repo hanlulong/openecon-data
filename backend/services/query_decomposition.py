@@ -10,7 +10,7 @@ import logging
 import re
 from typing import List
 
-from ..models import DataPoint, NormalizedData
+from ..models import DataPoint, NormalizedData, ParsedIntent
 from ..routing.country_resolver import CountryResolver
 from ..utils.providers import normalize_provider_name
 from .indicator_resolution import (
@@ -23,6 +23,19 @@ from .provider_strategy import collect_target_countries
 from .relevance_scorer import extract_ranking_value
 
 logger = logging.getLogger(__name__)
+
+
+def dimension_breakdown_axis(intent: ParsedIntent) -> str:
+    """A requested member breakdown, distinct from a single fixed dimension filter."""
+    axis = str((intent.parameters or {}).get("__statscan_decomposition_axis") or "").strip()
+    if axis:
+        return axis
+    kind = str(intent.decompositionType or "").strip().lower()
+    if intent.needsDecomposition and kind.replace("_", " ") in {
+        "dimension", "sex", "gender", "ages", "age group", "age groups",
+    }:
+        return kind
+    return ""
 
 
 def generate_sub_query(original_query: str, entity: str, decomposition_type: str) -> str:

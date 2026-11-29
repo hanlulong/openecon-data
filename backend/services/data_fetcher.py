@@ -3019,66 +3019,36 @@ async def _fetch_from_statscan(svc: Any, intent: ParsedIntent, params: dict) -> 
                     exc,
                 )
 
-    # EARLY DISPATCH: When __dimensions comes from the delta/merge path,
-    # route directly to fetch_with_dimensions or fetch_multi_province_data.
-    # This MUST happen before any other dispatch path (industry breakdown,
-    # dynamic discovery, etc.) that could divert to the wrong table.
-    if (dimensions and params.get("__dimensions")) or dimension_decomposition_axis:
+    if dimension_decomposition_axis:
+        if not state_product_id:
+            raise DataNotAvailableError(
+                f"No Statistics Canada table was resolved for the {dimension_decomposition_axis} breakdown"
+            )
+        indicator_label = str(
+            params.get("__semantic_indicator_label") or params.get("__display_indicator_label")
+            or (intent.indicators[0] if intent.indicators else indicator) or ""
+        )
+        # A single filtered coordinate cannot answer a request to expand an axis.
+        axis_request = {
+            "productId": state_product_id,
+            "indicator": params.get("__base_indicator") or indicator,
+            "indicatorLabel": indicator_label,
+            "axis": dimension_decomposition_axis,
+            "periods": _statscan_periods_from_date_range(params, 60),
+            "dimensions": dimensions,
+            "startDate": params.get("startDate"),
+            "endDate": params.get("endDate"),
+        }
+        try:
+            return await svc.statscan_provider.fetch_multi_dimension_data(axis_request)
+        except ValueError as exc:
+            raise DataNotAvailableError(
+                f"Statistics Canada could not serve the {dimension_decomposition_axis} breakdown: {exc}"
+            ) from exc
+
+    if dimensions and params.get("__dimensions"):
         _base = params.get("__base_indicator") or (indicator or "").upper().replace(" ", "_").replace("-", "_")
         _has_exact_product = bool(state_product_id)
-
-        if dimension_decomposition_axis and _has_exact_product:
-            try:
-                _product_id_dim = state_product_id
-
-                if _product_id_dim:
-                    dimension_periods = _statscan_periods_from_date_range(params, 60)
-                    decomposition_params = {
-                        "productId": _product_id_dim,
-                        "indicator": _base,
-                        "indicatorLabel": params.get("__semantic_indicator_label") or params.get("__display_indicator_label") or str(intent.indicators[0] if intent.indicators else _base),
-                        "axis": dimension_decomposition_axis,
-                        "periods": dimension_periods,
-                        "dimensions": dimensions,
-                        "startDate": params.get("startDate"),
-                        "endDate": params.get("endDate"),
-                    }
-                    logger.info(
-                        "StatsCan EARLY dimension decomposition dispatch: %s product=%s axis=%s",
-                        _base,
-                        _product_id_dim,
-                        dimension_decomposition_axis,
-                    )
-                    results = await svc.statscan_provider.fetch_multi_dimension_data(decomposition_params)
-                    return results if isinstance(results, list) else [results]
-            except Exception as e:
-                if "statscan_required_dimension_missing" in str(e):
-                    raise
-                logger.warning(f"StatsCan dimension decomposition dispatch failed: {e}. Trying product-preserving fallback.")
-                if state_product_id:
-                    try:
-                        start_year = int(params["startDate"][:4]) if params.get("startDate") else None
-                        end_year = int(params["endDate"][:4]) if params.get("endDate") else None
-                        series = await svc.statscan_provider.fetch_with_dimensions(
-                            base_indicator=_base,
-                            modifiers=dimensions,
-                            start_year=start_year,
-                            end_year=end_year,
-                            periods=params.get("periods", _statscan_periods_from_date_range(params, 240)),
-                            indicator_label=(
-                                params.get("__semantic_indicator_label")
-                                or params.get("__display_indicator_label")
-                                or str(intent.indicators[0] if intent.indicators else _base)
-                            ),
-                            product_id=state_product_id,
-                        )
-                        return series if isinstance(series, list) else [series]
-                    except Exception as fallback_exc:
-                        logger.warning(
-                            "StatsCan product-preserving dimension fallback failed: %s. Falling through.",
-                            fallback_exc,
-                        )
-
 
         # Check if this is a dimension BREAKDOWN (e.g., Geography="Province")
         # vs a dimension FILTER (e.g., Geography="Ontario")
@@ -4494,6 +4464,10 @@ async def fetch_data(
             latest=_latest_obs,
             series=_pre_window_series,
         )
+
+    if (params.get("__statscan_decomposition_axis") and result
+            and len(result) != len(_pre_window_series)):
+        raise DataNotAvailableError("The requested time window does not cover every breakdown member")
 
     if not result or (len(result) == 1 and not result[0].data):
         raise DataNotAvailableError(

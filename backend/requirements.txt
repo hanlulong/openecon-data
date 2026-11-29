@@ -1,6 +1,6 @@
 fastapi>=0.111.0
 uvicorn[standard]>=0.30.0
-httpx>=0.27.0
+httpx[http2]>=0.27.0
 # Provider availability breaker + transport retry (providers/base.py).
 # pybreaker is pinned exactly: base.py reads its private _state_storage.opened_at
 # to refuse before I/O (guarded, but re-verify on any upgrade).
@@ -50,5 +50,3 @@ slowapi>=0.1.9
 
 # Data Export (2025-11-29)
 pandas>=2.0.0
-
-curl_cffi>=0.7.0  # StatsCan TLS-fingerprint WAF bypass (Chrome impersonation)

@@ -2928,6 +2928,7 @@ class StatsCanProvider(BaseProvider):
     async def _download_full_table_csv_bundle(
         self,
         product_id: str,
+        coordinates: Optional[set[tuple[int, ...]]] = None,
     ) -> tuple[List[Dict[str, str]], List[List[str]], str]:
         normalized_product_id = self._normalize_metadata_product_id(product_id)
         if not normalized_product_id:
@@ -2999,7 +3000,11 @@ class StatsCanProvider(BaseProvider):
                         )
                 with archive.open(data_name) as handle:
                     data_reader = csv.DictReader(io.TextIOWrapper(handle, encoding="utf-8-sig", newline=""))
-                    rows = [dict(row) for row in data_reader]
+                    rows = [
+                        row for row in data_reader
+                        if coordinates is None
+                        or self._csv_coordinate_members(row.get("COORDINATE") or row.get("Coordinate")) in coordinates
+                    ]
                 with archive.open(metadata_name) as handle:
                     metadata_reader = csv.reader(io.TextIOWrapper(handle, encoding="utf-8-sig", newline=""))
                     metadata_rows = [list(row) for row in metadata_reader]
@@ -3159,11 +3164,16 @@ class StatsCanProvider(BaseProvider):
         product_id = self._normalize_metadata_product_id(params.get("productId") or params.get("indicator") or "")
         if not product_id:
             raise DataNotAvailableError("Statistics Canada full-table CSV fetch requires a product ID")
+        rows, csv_url = await self._get_full_table_csv_rows(product_id)
+        return self._series_from_full_table_rows(product_id, rows, csv_url, params)
+
+    def _series_from_full_table_rows(
+        self, product_id: str, rows: List[Dict[str, str]], csv_url: str, params: Dict[str, Any],
+    ) -> NormalizedData:
         display_indicator = str(params.get("indicatorLabel") or params.get("indicator") or product_id).strip() or product_id
         geography = params.get("geography")
         start_date = params.get("startDate")
         end_date = params.get("endDate")
-        rows, csv_url = await self._get_full_table_csv_rows(product_id)
         metadata = self._cube_metadata_cache.get(product_id) or {}
         selected_rows, coordinate, value_column = self._select_full_table_rows(
             rows,
@@ -4661,123 +4671,113 @@ class StatsCanProvider(BaseProvider):
 
         indicator_lower = display_indicator.lower().replace("_", " ")
 
-        missing_required_dimensions: List[str] = []
-        for dim_idx, dim_info in enumerate(dimensions_list):
-            if dim_idx == axis_dim_idx:
+        # Resolve each fixed member once. A label such as Ontario must point at
+        # that published member for every result in the breakdown.
+        positions = [0] * len(dimensions_list)
+        applied = set()
+        fixed_labels = []
+        filters = {key: str(value).strip() for key, value in fixed_dimensions.items() if value}
+        for idx, dim in enumerate(dimensions_list):
+            name = str(dim.get("dimensionNameEn") or "")
+            members = dim.get("member", [])
+            canonical = next(iter(self._normalize_dimension_filters({name: True})), "")
+            hints = [key for key in filters if key == canonical or key in name.casefold()]
+            applied.update(hints)
+            if idx == axis_dim_idx:
                 continue
-            dim_name = str(dim_info.get("dimensionNameEn", "") or "")
-            dim_name_lower = dim_name.lower()
-            members = dim_info.get("member", [])
-            has_supplied_member = False
-            for hint, search_term in fixed_dimensions.items():
-                hint_lower = str(hint or "").strip().lower()
-                if not str(search_term or "").strip():
-                    continue
-                if hint_lower in dim_name_lower or dim_name_lower in hint_lower:
-                    if self._find_member_id_by_keywords(members, [str(search_term)]) is not None:
-                        has_supplied_member = True
-                        break
-            if has_supplied_member:
-                continue
-            # Pass the indicator so the guard matches the SAME default the build
-            # loop below would compute (aggregate/semantic branch) and only fails
-            # closed on genuinely undefaultable dimensions.
-            if self._requires_explicit_dimension_member(dim_name, members, indicator_lower):
-                missing_required_dimensions.append(dim_name)
+            if hints:
+                ids = {self._find_member_id_by_keywords(members, [filters[key]]) for key in hints}
+                if None in ids or len(ids) != 1:
+                    self._raise_required_dimension(product_id, name)
+                positions[idx] = ids.pop()
+                fixed_labels.append(filters[hints[0]])
+            else:
+                selected = self._select_default_member_id(name, members, indicator_lower)
+                if selected is None and len(members) == 1:
+                    selected = members[0].get("memberId")
+                if selected is None:
+                    self._raise_required_dimension(product_id, name)
+                positions[idx] = selected
+        if missing := filters.keys() - applied:
+            self._raise_required_dimension(product_id, ", ".join(sorted(missing)))
 
-        if missing_required_dimensions:
-            raise DataNotAvailableError(
-                "fail-closed supportability block: "
-                "reason=statscan_required_dimension_missing; "
-                f"product={product_id}; "
-                f"missing_dimensions={', '.join(missing_required_dimensions)}"
-            )
-
-        coordinate_requests: List[Dict[str, Any]] = []
-        member_name_by_coordinate: Dict[str, str] = {}
-
+        labels = {}
+        coordinate_requests = []
         for member_id, member_name in axis_members:
-            coordinate_parts: List[str] = []
-            for dim_idx, dim_info in enumerate(dimensions_list):
-                dim_name = str(dim_info.get("dimensionNameEn", "") or "")
-                dim_name_lower = dim_name.lower()
-                members = dim_info.get("member", [])
+            positions[axis_dim_idx] = member_id
+            coord = self._build_wds_coordinate(positions)
+            labels[coord] = f"{display_indicator} - {', '.join([*fixed_labels, member_name])}"
+            coordinate_requests.append({"productId": product_id, "coordinate": coord, "latestN": periods})
 
-                if dim_idx == axis_dim_idx:
-                    coordinate_parts.append(str(member_id))
-                    continue
+        async def fetch_csv_members() -> List[NormalizedData]:
+            wanted = {self._csv_coordinate_members(coord): coord for coord in labels}
+            rows, _, url = await self._download_full_table_csv_bundle(product_id, set(wanted))
+            by_coordinate = {coord: [] for coord in labels}
+            for row in rows:
+                members = self._csv_coordinate_members(row.get("COORDINATE") or row.get("Coordinate"))
+                by_coordinate[wanted[members]].append(row)
+            results = []
+            for coord, label in labels.items():
+                series = self._series_from_full_table_rows(product_id, by_coordinate[coord], url, {
+                    **params, "indicatorLabel": label, "coordinate": coord,
+                    "geography": geography_label,
+                })
+                # CSV omits WDS padding. Retain one series identity across both sources.
+                series.metadata.seriesId = f"{product_id}:{coord}"
+                results.append(series)
+            return results
 
-                matched = False
-                for hint, search_term in fixed_dimensions.items():
-                    hint_lower = str(hint or "").strip().lower()
-                    if hint_lower in dim_name_lower or dim_name_lower in hint_lower:
-                        mid = self._find_member_id_by_keywords(members, [str(search_term)])
-                        if mid is not None:
-                            coordinate_parts.append(str(mid))
-                            matched = True
-                            break
-
-                if matched:
-                    continue
-
-                coordinate_parts.append(
-                    str(self._select_default_member_id(dim_name, members, indicator_lower))
-                )
-
-            while len(coordinate_parts) < 10:
-                coordinate_parts.append("0")
-
-            coordinate = ".".join(coordinate_parts[:10])
-            coordinate_requests.append(
-                {"productId": product_id, "coordinate": coordinate, "latestN": periods}
-            )
-            member_name_by_coordinate[coordinate] = str(member_name or "").strip()
+        if metadata.get("_source") == "full_table_csv":
+            if not metadata.get("_native_coordinate_members"):
+                raise ResultVerificationUnavailable("Statistics Canada CSV lacks published coordinate members")
+            return await fetch_csv_members()
 
         client = get_statscan_http_client()
-        response = await self._post_with_retry(
-            client,
-            f"{self.base_url}/getDataFromCubePidCoordAndLatestNPeriods",
-            json=coordinate_requests,
-            headers={"Content-Type": "application/json"},
-            timeout=300.0,
-        )
-        payload = response.json()
+        try:
+            response = await self._post_with_retry(
+                client, f"{self.base_url}/getDataFromCubePidCoordAndLatestNPeriods",
+                raise_on_status=False, json=coordinate_requests,
+                headers={"Content-Type": "application/json"}, timeout=300.0,
+            )
+            self._raise_for_status_or_data_unavailable(response, f"fetching dimension '{axis_hint}'")
+            payload = response.json()
+        except DataNotAvailableError as exc:
+            if not variant_retry_allowed(exc):
+                raise
+            return await fetch_csv_members()
 
-        results: List[NormalizedData] = []
-        for idx, result_obj in enumerate(payload):
-            data_object = result_obj.get("object", {})
+        results = {}
+        for result_obj in payload:
+            data_object = result_obj.get("object") or {}
             coordinate = data_object.get("coordinate", "")
-            member_name = member_name_by_coordinate.get(coordinate, f"Member {idx + 1}")
-            if result_obj.get("status") != "SUCCESS":
-                continue
-
-            vector_data = data_object.get("vectorDataPoint", [])
+            if (result_obj.get("status") != "SUCCESS" or coordinate not in labels
+                    or coordinate in results
+                    or str(data_object.get("productId", product_id)) != str(product_id)):
+                return await fetch_csv_members()
+            vector_data = data_object.get("vectorDataPoint") or []
             if not vector_data:
-                continue
+                return await fetch_csv_members()
+            data_points = [{"date": point["refPer"], "value": point["value"]} for point in vector_data]
+            data_points = self._filter_by_date_range(data_points, start_date, end_date)
+            if not any(point["value"] is not None for point in data_points):
+                return await fetch_csv_members()
 
-            frequency_code = vector_data[0].get("frequencyCode", 6)
-            frequency = self.FREQUENCY_MAP.get(frequency_code, "unknown")
+            frequency = self._map_frequency(vector_data[0].get("frequencyCode", 6))
             scalar_factor = vector_data[0].get("scalarFactorCode", 0)
-            unit = self.SCALAR_FACTOR_MAP.get(scalar_factor, "")
-            data_points = [
-                {
-                    "date": point["refPer"],
-                    "value": point["value"] if point["value"] is not None else None,
-                }
-                for point in vector_data
-            ]
-            if start_date or end_date:
-                data_points = self._filter_by_date_range(data_points, start_date, end_date)
-
-            fixed_labels = [
-                str(value).strip()
-                for value in fixed_dimensions.values()
-                if str(value or "").strip()
-            ]
-            label_parts = [part for part in [*fixed_labels, member_name] if part]
-            indicator_name = display_indicator
-            if label_parts:
-                indicator_name = f"{display_indicator} - {', '.join(label_parts)}"
+            indicator_name = labels[coordinate]
+            member_ids = self._csv_coordinate_members(coordinate)
+            unit_codes = {
+                int(member["memberUomCode"])
+                for dim, mid in zip(dimensions_list, member_ids)
+                for member in dim.get("member", [])
+                if member.get("memberId") == mid and member.get("memberUomCode") is not None
+            }
+            unit = self._map_scalar_factor(scalar_factor) or "units"
+            if len(unit_codes) == 1:
+                codeset = await self._get_uom_codeset()
+                unit = codeset.get(next(iter(unit_codes)), unit)
+            if unit.casefold() in {"percent", "percentage"}:
+                unit = "percent"
 
             metadata = Metadata(
                 source="Statistics Canada",
@@ -4795,11 +4795,8 @@ class StatsCanProvider(BaseProvider):
                 startDate=data_points[0]["date"] if data_points else None,
                 endDate=data_points[-1]["date"] if data_points else None,
             )
-            results.append(NormalizedData(metadata=metadata, data=data_points))
+            results[coordinate] = NormalizedData(metadata=metadata, data=data_points)
 
-        if not results:
-            raise DataNotAvailableError(
-                f"No data returned for axis '{axis_hint}' on product {product_id}."
-            )
-
-        return results
+        if results.keys() != labels.keys():
+            return await fetch_csv_members()
+        return [results[coord] for coord in labels]

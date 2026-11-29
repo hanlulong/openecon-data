@@ -58,6 +58,7 @@ def service(responses):
         _cross_provider_fallback_refused=lambda intent: False,
         eurostat_provider=SimpleNamespace(fetch_indicator=AsyncMock(side_effect=fetch)),
     )
+    svc._verify_dimension_breakdown = QueryService._verify_dimension_breakdown.__get__(svc)
     return svc, calls
 
 

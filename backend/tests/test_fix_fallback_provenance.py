@@ -207,3 +207,85 @@ def test_ambiguous_or_empty_returned_identity_clears_foreign_state(series_ids, t
     svc._persist_verified_conversation_state("conv-no-single-code", state, data, intent=intent)
     assert state.resolved_indicator_code is None
     assert state.last_indicators_resolved is None
+
+
+def _dimension_intent(members):
+    return ParsedIntent(
+        apiProvider="STATSCAN", indicators=["unemployment rate"],
+        parameters={"country": "Canada", "startDate": "2020-01-01",
+                    "__statscan_decomposition_axis": "Sex", "__statscan_product_id": "14100375"},
+        originalQuery="Canada unemployment rate by sex", clarificationNeeded=False,
+        needsDecomposition=True, decompositionType="dimension", decompositionEntities=members,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dimension_fallback_resolves_and_serves_every_evidenced_member():
+    service = _fallback_service([])
+    service._select_indicator_query_for_resolution.return_value = "unemployment rate"
+    service._collect_target_countries.return_value = ["Canada"]
+
+    async def fetch(intent):
+        concept = intent.indicators[0]
+        assert concept == intent.originalQuery == intent.parameters["__semantic_indicator_label"]
+        assert "__statscan_product_id" not in intent.parameters
+        assert intent.parameters["startDate"] == "2020-01-01"
+        return [_series(source="World Bank", indicator=concept, series_id=concept, country="Canada")]
+
+    service._fetch_data = AsyncMock(side_effect=fetch)
+    intent = _dimension_intent(["Females", "Males"])
+    result = await service._try_with_fallback(intent, RuntimeError("primary unavailable"))
+    assert [row.metadata.indicator for row in result] == [
+        "unemployment rate (Sex: Females)", "unemployment rate (Sex: Males)",
+    ]
+    judged = service._judge_fallback_match.await_args.args[2]
+    assert [row.metadata.indicator for row in judged] == [row.metadata.indicator for row in result]
+    assert intent.apiProvider == "WORLDBANK"
+    assert "__statscan_product_id" not in intent.parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members, answers", [
+    (None, []),
+    (["Male"], []),
+    (["Male", "MALE"], []),
+    (["Male", "Female"], ["one", "one"]),
+    (["Male", "Female"], ["one", None]),
+])
+async def test_unverified_or_incomplete_dimension_fallback_preserves_failure(members, answers):
+    service = _fallback_service([])
+    service._fetch_data.side_effect = [
+        [_series(source="World Bank", indicator=a, series_id=a)] if a else [] for a in answers
+    ]
+    with pytest.raises(RuntimeError, match="primary unavailable"):
+        await service._try_with_fallback(_dimension_intent(members), RuntimeError("primary unavailable"))
+    assert service._fetch_data.await_count == len(answers)
+    service._judge_fallback_match.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dimension_judge_inspects_series_after_third_member(monkeypatch):
+    from backend.services import semantic_match_judge as judge
+
+    review = AsyncMock(return_value=None)
+    monkeypatch.setattr(judge, "_structured_judgment", review)
+    members = ["15 to 24", "25 to 34", "35 to 44", "45 to 54"]
+    rows = [_series(source="World Bank", indicator=f"Unemployment {label}", series_id=label) for label in members]
+    await judge.judge_fallback_result(
+        None, original_indicators=["unemployment rate"], original_query="Unemployment by age",
+        original_concept="unemployment", fallback_result=rows, dimension_axis="Age", dimension_members=members,
+    )
+    assert "Unemployment 45 to 54" in review.await_args.kwargs["user_prompt"]
+    assert "missing" in review.await_args.kwargs["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_dimension_fallback_requires_a_common_observation_period():
+    service = _fallback_service([])
+    first = _series(source="World Bank", indicator="Female unemployment", series_id="F")
+    second = _series(source="World Bank", indicator="Male unemployment", series_id="M")
+    second.data[0].date = "2024-01-01"
+    service._fetch_data.side_effect = [[first], [second]]
+    with pytest.raises(RuntimeError, match="primary unavailable"):
+        await service._try_with_fallback(_dimension_intent(["Female", "Male"]), RuntimeError("primary unavailable"))
+    service._judge_fallback_match.assert_not_awaited()

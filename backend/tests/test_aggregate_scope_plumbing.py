@@ -327,7 +327,6 @@ async def test_actual_parse_plan_fetch_and_validation_preserve_entities(monkeypa
         svc.pipeline = QueryPipeline(svc)
         svc.settings = SimpleNamespace(use_minimal_execution_plan=True, use_post_fetch_semantic_judge=False)
         svc._build_multi_concept_query_clarification = lambda **kwargs: None
-        svc._rerank_data_by_query_relevance = lambda query, data: data
         svc._apply_ranking_projection = lambda query, data: data
         svc._maybe_recover_from_uncertain_match = AsyncMock(return_value=None)
         svc._build_uncertain_result_clarification = lambda **kwargs: None

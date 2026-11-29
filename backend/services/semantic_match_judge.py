@@ -175,10 +175,11 @@ def _judge_user_prompt(
     fallback_result: List[NormalizedData],
     original_query: Optional[str],
     original_concept: Optional[str],
+    all_series: bool = False,
 ) -> str:
     candidate_summaries = [
         _series_summary(series)
-        for series in fallback_result[:3]
+        for series in (fallback_result if all_series else fallback_result[:3])
     ]
     return (
         f"Original query: {str(original_query or '').strip() or '(not provided)'}\n"
@@ -322,6 +323,8 @@ async def judge_fallback_result(
     original_concept: Optional[str],
     timeout_s: Optional[float] = None,
     prior_measure: Optional[dict[str, Any]] = None,
+    dimension_axis: Optional[str] = None,
+    dimension_members: Optional[list[str]] = None,
 ) -> Optional[SemanticMatchJudgment]:
     """Ask the configured LLM whether fallback metadata matches the request.
 
@@ -336,7 +339,17 @@ async def judge_fallback_result(
         fallback_result=fallback_result,
         original_query=original_query,
         original_concept=original_concept,
+        all_series=bool(dimension_axis),
     )
+    if dimension_axis:
+        system_prompt += (
+            "\nVerify the entire requested breakdown. The actual series metadata must identify each "
+            "requested member distinctly for every requested geography, with the same economic measure, "
+            "methodology, compatible units and frequency, and all fixed filters preserved. "
+            "An aggregate, duplicate or wrong subgroup cannot replace a member. If any member is missing, "
+            "return mismatch. If the labels do not establish coverage, return uncertain."
+        )
+        user_prompt += "\nRequested axis and members: " + json.dumps([dimension_axis, dimension_members], ensure_ascii=False)
     if prior_measure:
         system_prompt += (
             "\nFor a follow-up that retains the measure, compare the candidate with the previous "

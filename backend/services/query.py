@@ -97,6 +97,7 @@ from ..utils.request_budget import (
 from ..services.http_pool import extended_timeout
 from ..services.query_decomposition import (
     generate_sub_query,
+    dimension_breakdown_axis,
     apply_ranking_projection as _qd_apply_ranking_projection,
     maybe_expand_ranking_country_scope as _qd_maybe_expand_ranking_country_scope,
 )
@@ -238,6 +239,7 @@ from ..services.data_fetcher import (
     multi_indicator_partial_note as _df_multi_indicator_partial_note,
     served_series_identity as _df_served_series_identity,
     _has_statscan_mechanical_dimension_dispatch_authority as _df_has_statscan_mechanical_dimension_dispatch_authority,
+    _fetch_from_statscan as _df_fetch_from_statscan,
     _statscan_periods_from_date_range as _df_statscan_periods_from_date_range,
     _FRED_DISCOVERY_SCOPED_KEYS as _DF_FRED_DISCOVERY_SCOPED_KEYS,
 )
@@ -1303,8 +1305,12 @@ class QueryService:
         data: List[Any],
         *,
         is_multi_indicator: bool = False,
+        intent: Optional[ParsedIntent] = None,
     ) -> List[Any]:
-        """Delegates to :func:`relevance_scorer.rerank_data_by_query_relevance`."""
+        # Published breakdown members form one answer. Relevance filtering
+        # individual labels could discard part of an already verified set.
+        if intent is not None and dimension_breakdown_axis(intent):
+            return data
         return _rs_rerank_data_by_query_relevance(query, data, is_multi_indicator=is_multi_indicator)
 
     def _extract_ranking_value(
@@ -1881,7 +1887,7 @@ class QueryService:
                 )
                 if fallback_data:
                     logger.info("✅ Fallback succeeded after empty primary response")
-                    fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                    fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=intent)
                     fallback_data = self._apply_ranking_projection(query, fallback_data)
                     fallback_data, coverage_warning = await self._maybe_improve_country_coverage(
                         query,
@@ -2023,7 +2029,7 @@ class QueryService:
                 processingSteps=tracker.to_list() if tracker else None,
             )
 
-        data = self._rerank_data_by_query_relevance(query, data, is_multi_indicator=validation.is_multi_indicator)
+        data = self._rerank_data_by_query_relevance(query, data, is_multi_indicator=validation.is_multi_indicator, intent=intent)
         data = self._apply_ranking_projection(query, data)
         coverage_warning = None
         if not skip_post_fetch_clarification:
@@ -2136,7 +2142,7 @@ class QueryService:
             return None  # A single cache key cannot establish each leg's provenance.
         try:
             stale_data = await self._get_stale_from_cache(
-                normalize_provider_name(intent.apiProvider), intent.parameters or {}
+                normalize_provider_name(intent.apiProvider), intent.parameters or {}, intent=intent
             )
         except Exception as stale_exc:
             logger.warning("Stale cache retrieval failed (last-resort fallback): %s", stale_exc)
@@ -2395,6 +2401,7 @@ class QueryService:
         ))
         started = time.perf_counter()
         prior_measure = (intent.parameters or {}).get("__measure_continuity")
+        axis = dimension_breakdown_axis(intent)
         judgment = await _smj_judge_fallback_result(
             self,
             original_indicators=original_indicators,
@@ -2405,6 +2412,7 @@ class QueryService:
             ),
             timeout_s=timeout_s,
             **({"prior_measure": prior_measure} if prior_measure else {}),
+            **({"dimension_axis": axis, "dimension_members": intent.decompositionEntities} if axis else {}),
         )
         latency = time.perf_counter() - started
         if judgment is None:
@@ -3788,6 +3796,9 @@ class QueryService:
         ):
             cache_params.pop(internal_key, None)
         cache_params["_cache_version"] = self.CACHE_KEY_VERSION
+        if cache_params.get("__statscan_decomposition_axis"):
+            # Older entries could hold a scalar under the same axis and table.
+            cache_params["_dimension_coverage_version"] = 1
         execution_plan_identity = params.get("__execution_plan_identity") if params else None
         if execution_plan_identity:
             cache_params["_provider"] = normalize_provider_name(
@@ -3924,7 +3935,7 @@ class QueryService:
 
         return None
 
-    async def _get_stale_from_cache(self, provider: str, params: dict):
+    async def _get_stale_from_cache(self, provider: str, params: dict, *, intent: Optional[ParsedIntent] = None):
         """Get stale (expired) cached data as fallback when provider is down.
 
         Returns data even if TTL has expired — a 1-hour-old GDP dataset
@@ -3935,6 +3946,11 @@ class QueryService:
         if stale and self._cached_result_has_complete_country_coverage(params, stale):
             if await self._matches_retained_measure(params, stale) is not True:
                 return None
+            if intent is not None:
+                try:
+                    await self._verify_dimension_breakdown(intent, stale if isinstance(stale, list) else [stale])
+                except DataNotAvailableError:
+                    return None
             logger.info(f"📦 Serving STALE cache for {provider} (provider may be down)")
             return stale
         if stale:
@@ -4733,6 +4749,53 @@ class QueryService:
             windowCoverage=coverage,
         )
 
+    async def _fetch_fallback_dimension_members(
+        self, fallback_intent: ParsedIntent, indicator: str, axis: str,
+        members: list[str], countries: list[str],
+    ) -> list[NormalizedData]:
+        """Resolve each evidenced member in the new provider's own catalog."""
+        slots = asyncio.Semaphore(3)
+        filters = fallback_intent.parameters.get("__dimensions") or fallback_intent.parameters.get("dimensions") or {}
+        if not isinstance(filters, dict):
+            return []
+        qualifiers = [
+            f"{key}: {value}" for key, value in filters.items()
+            if value and str(key).casefold() != axis.casefold()
+        ]
+
+        async def fetch_member(member: str) -> list[NormalizedData]:
+            coordinates = [f"{axis}: {member}", *qualifiers]
+            concept = f"{indicator} ({', '.join(coordinates)})"
+            intent = fallback_intent.model_copy(deep=True)
+            for key in list(intent.parameters):
+                if key.startswith("__statscan_") or key in (
+                    "productId", "vectorId", "__authoritative_pick_code", "__authoritative_pick_provider",
+                    "__indicator_selection_source", "__base_indicator",
+                ):
+                    intent.parameters.pop(key)
+            intent.parameters["__semantic_indicator_label"] = concept
+            intent.parameters["__display_indicator_label"] = concept
+            intent.indicators = [concept]
+            intent.originalQuery = intent.resolvedQuery = intent.parameters["__original_query"] = concept
+            async with slots:
+                series = await self._fetch_data(intent)
+            if not series or not self._is_fallback_relevant([indicator], series, countries, concept):
+                return []
+            return series
+
+        # Retain order for the semantic judge. Every leg must contain real,
+        # distinct observations in at least one common reporting period.
+        groups = await asyncio.gather(*(fetch_member(member) for member in members), return_exceptions=True)
+        if any(isinstance(group, BaseException) or not group for group in groups):
+            return []
+        result = [series for group in groups for series in group]
+        identities = {(row.metadata.source, row.metadata.country, row.metadata.seriesId or row.metadata.indicator)
+                      for row in result}
+        if len(identities) != len(result):
+            return []
+        periods = [{point.date for point in row.data if point.value is not None} for row in result]
+        return result if periods and set.intersection(*periods) else []
+
     async def _try_with_fallback(self, intent: ParsedIntent, primary_error: Exception):
         """
         Try to fetch data from fallback providers when primary fails.
@@ -4773,6 +4836,13 @@ class QueryService:
                 "🔒 Skipping cross-provider fallback for provider-locked intent (%s)",
                 primary_provider,
             )
+            raise primary_error
+
+        axis = dimension_breakdown_axis(intent)
+        members = list(intent.decompositionEntities or []) if axis else []
+        member_keys = {member.strip().casefold() for member in members if member.strip()}
+        if axis and (len(members) < 2 or len(member_keys) != len(members)):
+            # Without a member set, an alternate's scalar result cannot establish coverage.
             raise primary_error
 
         if not fallback_allowed():
@@ -4865,6 +4935,7 @@ class QueryService:
                 isFollowUp=intent.isFollowUp,
                 followUpType=intent.followUpType,
                 resolvedQuery=intent.resolvedQuery,
+                **({"subnationalRegion": intent.subnationalRegion, "language": intent.language} if axis else {}),
             )
 
         async def _try_single_fallback(fallback_provider: str, *, last_stage: bool) -> Optional[list]:
@@ -4885,7 +4956,11 @@ class QueryService:
                     # collapsed it to indicators_to_fetch=[first] and silently
                     # dropped every other requested series (data loss on a
                     # multi-indicator query whose primary provider failed).
-                    if fb_intent.indicators and len(fb_intent.indicators) > 1:
+                    if axis:
+                        result = await self._fetch_fallback_dimension_members(
+                            fb_intent, indicator, axis, members, target_countries,
+                        )
+                    elif fb_intent.indicators and len(fb_intent.indicators) > 1:
                         result = await self._fetch_multi_indicator_data(fb_intent)
                     else:
                         result = await self._fetch_data(fb_intent)
@@ -4960,6 +5035,10 @@ class QueryService:
                 if intent.parameters:
                     for key in ("indicator", "seriesId", "series_id", "code"):
                         intent.parameters.pop(key, None)
+                    if axis:
+                        for key in ("__statscan_product_id", "__statscan_product_authority", "productId",
+                                    "vectorId", "__authoritative_pick_code", "__authoritative_pick_provider"):
+                            intent.parameters.pop(key, None)
                 # intent.indicators may hold a primary-provider CODE (e.g. the
                 # WB multi-collapse path overwrites it with the resolved code);
                 # persisting that under the serving provider would leak a
@@ -6920,7 +6999,7 @@ class QueryService:
                     )
                     if fallback_data:
                         logger.info("✅ Fallback succeeded after empty primary response")
-                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=intent)
                         fallback_data = self._apply_ranking_projection(query, fallback_data)
                         fallback_data, coverage_warning = await self._maybe_improve_country_coverage(
                             query,
@@ -7013,7 +7092,7 @@ class QueryService:
                     processingSteps=tracker.to_list(),
                 )
 
-            data = self._rerank_data_by_query_relevance(query, data, is_multi_indicator=is_multi_indicator)
+            data = self._rerank_data_by_query_relevance(query, data, is_multi_indicator=is_multi_indicator, intent=intent)
             data = self._apply_ranking_projection(query, data)
             recovered_uncertain_data = await self._maybe_recover_from_uncertain_match(
                 query,
@@ -7089,7 +7168,7 @@ class QueryService:
                     fallback_data = await self._try_with_fallback(intent, exc)
                     if fallback_data:
                         logger.info("✅ Fallback succeeded!")
-                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=intent)
                         fallback_data = self._apply_ranking_projection(query, fallback_data)
                         fallback_data, coverage_warning = await self._maybe_improve_country_coverage(
                             query,
@@ -7128,7 +7207,7 @@ class QueryService:
             # A 1-hour-old GDP dataset is better than "No Data Available" during an API outage.
             if "intent" in locals() and intent and not is_multi_indicator_intent(intent):
                 stale_data = await self._get_stale_from_cache(
-                    normalize_provider_name(intent.apiProvider), intent.parameters or {}
+                    normalize_provider_name(intent.apiProvider), intent.parameters or {}, intent=intent
                 )
                 if stale_data:
                     stale_list = stale_data if isinstance(stale_data, list) else [stale_data]
@@ -7192,7 +7271,7 @@ class QueryService:
                     fallback_data = await self._try_with_fallback(intent, exc)
                     if fallback_data:
                         logger.info("✅ Fallback succeeded after error!")
-                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                        fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=intent)
                         fallback_data = self._apply_ranking_projection(query, fallback_data)
                         fallback_data, coverage_warning = await self._maybe_improve_country_coverage(
                             query,
@@ -7260,6 +7339,29 @@ class QueryService:
         """Delegates to :func:`data_fetcher.fetch_multi_indicator_data`."""
         with self._own_fetch_stage(intent):
             return await _df_fetch_multi_indicator_data(self, intent, fetcher=self._fetch_data)
+
+    async def _verify_dimension_breakdown(self, intent: ParsedIntent, data: List[NormalizedData]) -> None:
+        axis = dimension_breakdown_axis(intent)
+        if not axis:
+            return
+        if (normalize_provider_name(intent.apiProvider) == "STATSCAN"
+                and (intent.parameters or {}).get("__statscan_decomposition_axis")):
+            # Native batch dispatch validates each requested publisher coordinate.
+            return
+        members = intent.decompositionEntities or []
+        identities = {_df_served_series_identity(row)[:3] for row in data}
+        if (len(identities) != len(data) or len(data) < max(2, len(members))
+                or any(not any(point.value is not None for point in row.data) for row in data)):
+            raise DataNotAvailableError(f"Incomplete data for the requested {axis} breakdown")
+        # Series IDs from another provider cannot be compared to native cube
+        # coordinates. Verify the members and measure against their metadata.
+        verdict = await self._judge_fallback_match(
+            intent, intent.apiProvider, data, (intent.indicators or [""])[0],
+        )
+        if verdict is None:
+            raise ResultVerificationUnavailable(f"The application could not verify the {axis} breakdown")
+        if not verdict:
+            raise DataNotAvailableError(f"The returned series could not establish the requested {axis} breakdown")
 
     async def _matches_retained_measure(self, params: dict, data: List[NormalizedData]) -> Optional[bool]:
         measure = params.get("__measure_continuity")
@@ -7337,6 +7439,7 @@ class QueryService:
             # query. Reuse the existing verified pair/orientation dispatcher.
             history = await self._fetch_historical_exchange_from_fred(intent, params)
             if history:
+                await self._verify_dimension_breakdown(intent, history)
                 return history
             raise DataNotAvailableError("FRED cannot serve the requested currency pair")
         plan = execution_plan
@@ -7344,6 +7447,7 @@ class QueryService:
             current_plan = plan
             try:
                 data = await _df_fetch_data(self, intent, execution_plan=current_plan)
+                await self._verify_dimension_breakdown(intent, data)
                 if (
                     data and intent.subnationalRegion
                     and self._subnational_country_conflict(intent, (series.metadata for series in data))
@@ -7741,7 +7845,7 @@ class QueryService:
                     return result
                 elif isinstance(result, list):
                     # Rerank and project before returning
-                    result = self._rerank_data_by_query_relevance(query, result, is_multi_indicator=is_multi_indicator)
+                    result = self._rerank_data_by_query_relevance(query, result, is_multi_indicator=is_multi_indicator, intent=intent)
                     result = self._apply_ranking_projection(query, result)
                     result, coverage_warning = await self._maybe_improve_country_coverage(
                         query, intent, result,
@@ -7827,7 +7931,7 @@ class QueryService:
             )
             if fallback_data:
                 logger.info("✅ Standard pipeline: fallback provider succeeded")
-                fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=intent)
                 fallback_data = self._apply_ranking_projection(query, fallback_data)
                 fallback_data, coverage_warning = await self._maybe_improve_country_coverage(
                     query, intent, fallback_data,
@@ -7921,7 +8025,7 @@ class QueryService:
         # Last resort: serve stale (expired) cached data rather than nothing
         try:
             stale_data = None if is_multi_indicator else await self._get_stale_from_cache(
-                normalize_provider_name(intent.apiProvider), intent.parameters or {}
+                normalize_provider_name(intent.apiProvider), intent.parameters or {}, intent=intent
             )
             if stale_data:
                 stale_list = stale_data if isinstance(stale_data, list) else [stale_data]
@@ -8510,7 +8614,7 @@ class QueryService:
                         )
                         if fallback_data:
                             logger.info(f"✅ LangGraph: Fallback succeeded!")
-                            fallback_data = self._rerank_data_by_query_relevance(query, fallback_data)
+                            fallback_data = self._rerank_data_by_query_relevance(query, fallback_data, intent=fallback_intent)
                             fallback_data = self._apply_ranking_projection(query, fallback_data)
                             # Return successful fallback data
                             return QueryResponse(
@@ -8755,7 +8859,7 @@ class QueryService:
                 processingSteps=tracker.to_list() if tracker else None,
             )
 
-        data = self._rerank_data_by_query_relevance(query, data)
+        data = self._rerank_data_by_query_relevance(query, data, intent=intent)
         data = self._apply_ranking_projection(query, data)
         recovered_uncertain_data = await self._maybe_recover_from_uncertain_match(
             query,
@@ -9165,64 +9269,26 @@ class QueryService:
 
         # Check if provider has batch method for efficient multi-entity queries
         # This avoids timeouts by making single API call instead of N parallel requests
-        if normalize_provider_name(intent.apiProvider) == "STATSCAN" and intent.decompositionType == "dimension":
+        dimension_axis = (intent.parameters or {}).get("__statscan_decomposition_axis")
+        if normalize_provider_name(intent.apiProvider) == "STATSCAN" and dimension_axis:
             resolved_params = dict(intent.parameters or {})
-            dimension_axis = str(resolved_params.get("__statscan_decomposition_axis") or "").strip()
-            product_id = (
+            product_id = self._extract_statscan_product_id(
                 self._infer_statscan_product_id_for_followup(conversation_id, intent)
                 or resolved_params.get("__statscan_product_id")
                 or resolved_params.get("productId")
             )
-            product_id = self._extract_statscan_product_id(product_id)
-            provider_locked_dimension_request = bool(
+            if product_id and (
                 resolved_params.get("__exact_indicator_title_match")
                 or resolved_params.get("__exact_provider_code_match")
                 or _df_has_statscan_mechanical_dimension_dispatch_authority(resolved_params)
-            )
-            if (
-                provider_locked_dimension_request
-                and dimension_axis
-                and product_id
-                and hasattr(self.statscan_provider, "fetch_multi_dimension_data")
             ):
-                try:
-                    normalized_product_id = self.statscan_provider._normalize_metadata_product_id(product_id)
-                    if intent.parameters is None:
-                        intent.parameters = {}
-                    intent.parameters["indicator"] = normalized_product_id
-                    intent.parameters["__statscan_product_id"] = normalized_product_id
-
-                    indicator_name = intent.indicators[0] if intent.indicators else normalized_product_id
-                    dimensions = (
-                        resolved_params.get("dimensions")
-                        or resolved_params.get("__dimensions")
-                        or {}
-                    )
-                    params = {
-                        "productId": normalized_product_id,
-                        "indicator": resolved_params.get("__base_indicator") or resolved_params.get("indicator") or indicator_name,
-                        "indicatorLabel": str(resolved_params.get("__semantic_indicator_label") or indicator_name),
-                        "axis": dimension_axis,
-                        "periods": _df_statscan_periods_from_date_range(resolved_params, 60),
-                        "dimensions": dimensions,
-                        "startDate": resolved_params.get("startDate"),
-                        "endDate": resolved_params.get("endDate"),
-                    }
-                    logger.info(
-                        "🚀 Using StatsCan dimension batch method for product=%s axis=%s",
-                        normalized_product_id,
-                        dimension_axis,
-                    )
-                    batch_results = await self.statscan_provider.fetch_multi_dimension_data(params)
-                    logger.info("✅ StatsCan dimension batch method completed: %d series returned", len(batch_results))
-                    return batch_results if isinstance(batch_results, list) else [batch_results]
-                except Exception as e:
-                    if "statscan_required_dimension_missing" in str(e):
-                        raise
-                    logger.warning(
-                        "⚠️ StatsCan dimension batch method failed (%s), falling back to parallel decomposition",
-                        str(e),
-                    )
+                product_id = self.statscan_provider._normalize_metadata_product_id(product_id)
+                resolved_params.update(indicator=product_id, __statscan_product_id=product_id)
+                intent.parameters = resolved_params
+                return await _df_fetch_from_statscan(self, intent, resolved_params)
+            # Resolve an ungrounded table through the standard selector. Keep the
+            # axis on its fetch so an unavailable table can recover as a set.
+            return await self._fetch_data(intent)
 
         if normalize_provider_name(intent.apiProvider) == "STATSCAN" and intent.decompositionType in ["provinces", "regions", "territories"]:
             if hasattr(self.statscan_provider, 'fetch_multi_province_data'):
@@ -9387,6 +9453,12 @@ class QueryService:
 
         if not aggregated_data:
             raise DataNotAvailableError(f"All sub-queries failed for {intent.decompositionType}")
+
+        if dimension_breakdown_axis(intent):
+            for (member, _), result in zip(sub_queries, results):
+                if isinstance(result, BaseException) or not result:
+                    raise DataNotAvailableError(f"Missing data for dimension member {member}")
+            await self._verify_dimension_breakdown(intent, aggregated_data)
 
         return aggregated_data
 

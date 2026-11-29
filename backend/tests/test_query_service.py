@@ -5242,6 +5242,57 @@ class QueryServiceTests(unittest.TestCase):
                     )
                 )
 
+    def test_dimension_members_require_distinct_observations_from_every_subquery(self) -> None:
+        intent = ParsedIntent(
+            apiProvider="WORLD BANK", indicators=["unemployment rate"],
+            parameters={"country": "Canada"}, clarificationNeeded=False,
+            needsDecomposition=True, decompositionType="dimension",
+            decompositionEntities=["Male", "Female"],
+        )
+        male = sample_series_with(source="World Bank", indicator="male unemployment rate",
+                                  country="Canada", series_id="M")
+        female = sample_series_with(source="World Bank", indicator="female unemployment rate",
+                                    country="Canada", series_id="F")
+        for label, second in (("missing", []), ("duplicate", [male]),
+                              ("empty", [female.model_copy(update={"data": []})])):
+            with self.subTest(label), patch.object(
+                self.service, "_execute_sub_query", new=AsyncMock(side_effect=[[male], second]),
+            ):
+                with self.assertRaisesRegex(DataNotAvailableError, "Female|Incomplete data"):
+                    run(self.service._decompose_and_aggregate("by sex", intent, "dimension-coverage"))
+        with patch.object(self.service, "_execute_sub_query", new=AsyncMock(side_effect=[[male], [female]])):
+            self.assertEqual(run(self.service._decompose_and_aggregate("by sex", intent, "dimension-coverage")), [male, female])
+
+    def test_primary_dimension_fetch_checks_the_actual_member_set(self) -> None:
+        intent = ParsedIntent(
+            apiProvider="World Bank", indicators=["unemployment rate"],
+            parameters={"country": "Canada"}, clarificationNeeded=False,
+            needsDecomposition=True, decompositionType="dimension", decompositionEntities=["Male", "Female"],
+        )
+        male, female, total = [
+            sample_series_with(source="World Bank", indicator=label, series_id=label)
+            for label in ("Male rate", "Female rate", "Total rate")
+        ]
+        for rows, verdict in (([male], True), ([male, total], False)):
+            with self.subTest(rows=[r.metadata.indicator for r in rows]), patch(
+                "backend.services.query._df_fetch_data", new=AsyncMock(return_value=rows),
+            ):
+                self.service._judge_fallback_match.return_value = verdict
+                with self.assertRaises(DataNotAvailableError):
+                    run(self.service._fetch_data(intent))
+        rows = [male, female]
+        self.service._judge_fallback_match.return_value = True
+        with patch("backend.services.query._df_fetch_data", new=AsyncMock(return_value=rows)):
+            self.assertEqual(run(self.service._fetch_data(intent)), rows)
+        with patch.object(cache_service, "get_data_stale", return_value=[male]):
+            self.assertIsNone(run(self.service._get_stale_from_cache("WORLDBANK", intent.parameters, intent=intent)))
+
+    def test_axis_breakdown_avoids_legacy_scalar_cache_for_plan_and_stale_lookups(self) -> None:
+        for params in ({}, {"__execution_plan_identity": {"provider_request": {"provider": "STATSCAN"}}}):
+            self.assertNotIn("_dimension_coverage_version", self.service._build_cache_params("STATSCAN", params))
+            params = {**params, "__statscan_decomposition_axis": "Sex"}
+            self.assertEqual(self.service._build_cache_params("STATSCAN", params)["_dimension_coverage_version"], 1)
+
     def test_decompose_and_aggregate_preserves_statscan_required_dimension_supportability_block(self) -> None:
         intent = ParsedIntent(
             apiProvider="STATSCAN",
@@ -6544,7 +6595,12 @@ class QueryServiceTests(unittest.TestCase):
         with patch.object(self.service.pipeline, "parse_and_route", new_callable=AsyncMock, return_value=parse_result), \
              patch.object(self.service.pipeline, "validate_intent", return_value=validation), \
              patch.object(self.service, "_build_post_parse_clarification", new_callable=AsyncMock, return_value=None), \
-             patch.object(self.service, "_fetch_data", new_callable=AsyncMock, return_value=[sample_series_with(source="Statistics Canada", indicator="employment rate", country="Canada", series_id="14100287:7.9.1.1.1.1.0.0.0.0")]) as fetch_mock:
+             patch.object(self.service.statscan_provider, "get_dimension_members", new=AsyncMock(return_value=[])), \
+             patch.object(self.service, "_fetch_data", new=AsyncMock(return_value=[
+                 sample_series_with(source="Statistics Canada", indicator=f"employment rate - {member}",
+                                    country="Canada", series_id=f"14100287:7.9.1.{idx}.1.1.0.0.0.0")
+                 for idx, member in [(7, "25 to 54 years"), (8, "55 to 64 years")]
+             ])) as fetch_mock:
             response = run(self.service.process_query("Show by age group", conversation_id=conv_id))
 
         self.assertFalse(response.error)
@@ -10014,32 +10070,14 @@ class QueryServiceTests(unittest.TestCase):
             originalQuery="Show by age group",
         )
 
-        returned = [
-            sample_series_with(
-                source="Statistics Canada",
-                indicator="employment rate - 25 to 54 years",
-                country="Canada",
-                series_id="14100287:1.9.1.7.1.1.0.0.0.0",
-            ),
-            sample_series_with(
-                source="Statistics Canada",
-                indicator="employment rate - 55 to 64 years",
-                country="Canada",
-                series_id="14100287:1.9.1.8.1.1.0.0.0.0",
-            ),
-        ]
-
-        async def _fake_fetch_multi_dimension(params):
-            if params["productId"] == "14100330":
-                raise ValueError("Product 14100330 has no dimension matching axis 'Age group'")
-            return returned
-
+        missing_axis = ValueError("Product 14100330 has no dimension matching axis 'Age group'")
         with patch.object(self.service, "_get_from_cache", return_value=None), \
-             patch.object(self.service.statscan_provider, "fetch_multi_dimension_data", new_callable=AsyncMock, side_effect=_fake_fetch_multi_dimension) as fetch_multi_dim, \
-             patch.object(self.service.statscan_provider, "fetch_with_dimensions", new_callable=AsyncMock, return_value=returned[:1]):
-            data = run(self.service._fetch_data(intent))  # pylint: disable=protected-access
+             patch.object(self.service.statscan_provider, "fetch_multi_dimension_data", new_callable=AsyncMock, side_effect=missing_axis) as fetch_multi_dim, \
+             patch.object(self.service.statscan_provider, "fetch_with_dimensions", new_callable=AsyncMock) as fetch_scalar:
+            with self.assertRaisesRegex(DataNotAvailableError, "Age group"):
+                run(self.service._fetch_data(intent))
 
-        self.assertEqual(len(data), 1)
+        fetch_scalar.assert_not_awaited()
         self.assertEqual(fetch_multi_dim.await_count, 1)
         first_params = fetch_multi_dim.await_args_list[0].args[0]
         self.assertEqual(first_params["productId"], "14100330")

@@ -1272,6 +1272,61 @@ class TestFetchWithDimensionsCoordinates:
 
 class TestFetchMultiDimensionData:
     @pytest.mark.asyncio
+    async def test_unpublished_fixed_member_cannot_take_national_default(self, monkeypatch, statscan_provider):
+        metadata = _get_labour_metadata(statscan_provider)
+        statscan_provider._cube_metadata_cache["14100287"] = metadata
+        fetch = AsyncMock(side_effect=AssertionError("Unresolved geography must stop before WDS"))
+        monkeypatch.setattr(statscan_provider, "_post_with_retry", fetch)
+        with pytest.raises(DataNotAvailableError, match="Geography"):
+            await statscan_provider.fetch_multi_dimension_data({
+                "productId": "14100287", "axis": "Sex", "indicator": "employment",
+                "dimensions": {"geography": "unpublished region"},
+            })
+        fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("incomplete", ["missing", "empty", "suppressed", "duplicate", "wrong", "out_of_window"])
+    async def test_incomplete_batch_uses_each_exact_published_csv_member_once(
+        self, monkeypatch, statscan_provider, incomplete,
+    ):
+        cube_id = "12345678"
+        members = [{"memberId": i, "memberNameEn": name} for i, name in enumerate(
+            ["Both sexes", "Men", "Women"], start=1
+        )]
+        statscan_provider._cube_metadata_cache[cube_id] = {
+            "frequencyCode": 12, "dimension": [{"dimensionNameEn": "Sex", "member": members}],
+        }
+        male, female = (statscan_provider._build_wds_coordinate([i]) for i in (2, 3))
+
+        def entry(coord, points):
+            return {"status": "SUCCESS", "object": {"coordinate": coord, "vectorDataPoint": points}}
+
+        point = {"refPer": "2025-01-01", "value": 7.0}
+        payload = [entry(male, [point])]
+        if incomplete != "missing":
+            coord = male if incomplete == "duplicate" else "99" if incomplete == "wrong" else female
+            points = {"empty": [], "suppressed": [{**point, "value": None}],
+                      "out_of_window": [{**point, "refPer": "2020-01-01"}]}.get(incomplete, [point])
+            payload.append(entry(coord, points))
+        monkeypatch.setattr(statscan_provider, "_post_with_retry", AsyncMock(return_value=_MockResponse(payload)))
+        csv_rows = [
+            {"COORDINATE": str(i), "VALUE": value, "REF_DATE": "2025", "UOM": "Percent", "GEO": "Canada"}
+            for i, value in [(3, "6.5"), (2, "0")]
+        ]
+        download = AsyncMock(return_value=(csv_rows, [], "https://example.org/data.zip"))
+        monkeypatch.setattr(statscan_provider, "_download_full_table_csv_bundle", download)
+        params = {"productId": cube_id, "axis": "Sex", "indicator": "unemployment rate", "startDate": "2025"}
+        results = await statscan_provider.fetch_multi_dimension_data(params)
+        download.assert_awaited_once_with(cube_id, {(2,), (3,)})
+        assert [(result.metadata.seriesId, result.data[0].value) for result in results] == [
+            (f"{cube_id}:{male}", 0), (f"{cube_id}:{female}", 6.5),
+        ]
+        assert all(result.metadata.unit.lower() == "percent" for result in results)
+        download.return_value = (csv_rows[1:], [], "https://example.org/data.zip")
+        with pytest.raises(DataNotAvailableError):
+            await statscan_provider.fetch_multi_dimension_data(params)
+
+    @pytest.mark.asyncio
     async def test_age_group_decomposition_preserves_fixed_geography(self, monkeypatch, statscan_provider):
         metadata = _get_labour_metadata(statscan_provider)
         captured_requests = []
